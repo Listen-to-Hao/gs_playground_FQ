@@ -2,12 +2,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 DEMO_DIR = Path(__file__).resolve().parent
 
 os.environ["SDL_AUDIODRIVER"] = "dummy"
 os.environ["ALSOFT_DRIVERS"] = "null"
 os.environ["ALSA_CONFIG_PATH"] = (DEMO_DIR / "configs" / "asound-null.conf").as_posix()
+os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -132,6 +134,347 @@ def find_camera_id(model, camera_name: str) -> int | None:
     return None
 
 
+def tensor_rgb_to_u8(rgb_tensor) -> np.ndarray:
+    rgb_np = rgb_tensor.cpu().numpy()
+    if rgb_np.dtype != np.uint8:
+        rgb_np = np.clip(rgb_np * 255, 0, 255).astype(np.uint8)
+    return rgb_np
+
+
+def tensor_depth_to_np(depth_tensor) -> np.ndarray:
+    depth_np = depth_tensor.detach().cpu().numpy() if hasattr(depth_tensor, "detach") else np.asarray(depth_tensor)
+    if depth_np.ndim == 3 and depth_np.shape[-1] == 1:
+        depth_np = depth_np[..., 0]
+    return depth_np.astype(np.float32, copy=False)
+
+
+class TexturedMeshCompositor:
+    def __init__(self, object_cfgs: list[dict], max_faces_per_object: int = 60000):
+        import trimesh
+
+        self.objects = []
+        self.max_faces_per_object = int(max_faces_per_object)
+        for cfg in object_cfgs:
+            mesh_path = resolve_demo_path(cfg["mesh"])
+            scene = trimesh.load(mesh_path, force="scene")
+            mesh = scene.dump(concatenate=True)
+            scale = float(cfg.get("scale", 1.0))
+            vertices = np.asarray(mesh.vertices, dtype=np.float32) * scale
+            faces = np.asarray(mesh.faces, dtype=np.int32)
+            if cfg.get("proxy", "") == "box":
+                vertices, faces = self._box_proxy(vertices)
+            if "color" in cfg:
+                color = np.asarray(cfg["color"], dtype=np.float32)
+                if color.max() <= 1.0:
+                    color = color * 255.0
+                face_colors = np.tile(np.clip(color[:3], 0, 255).astype(np.uint8), (faces.shape[0], 1))
+            else:
+                face_colors = self._face_colors(mesh)
+
+            if faces.shape[0] > self.max_faces_per_object:
+                keep = np.linspace(0, faces.shape[0] - 1, self.max_faces_per_object).astype(np.int32)
+                faces = faces[keep]
+                face_colors = face_colors[keep]
+
+            self.objects.append(
+                {
+                    "link": str(cfg["link"]),
+                    "vertices": vertices,
+                    "faces": faces,
+                    "face_colors": face_colors,
+                }
+            )
+
+    def _face_colors(self, mesh) -> np.ndarray:
+        faces = np.asarray(mesh.faces, dtype=np.int32)
+        default = np.full((faces.shape[0], 3), 180, dtype=np.uint8)
+        visual = getattr(mesh, "visual", None)
+        uv = getattr(visual, "uv", None)
+        mat = getattr(visual, "material", None)
+        texture = getattr(mat, "baseColorTexture", None) if mat is not None else None
+        if uv is None or texture is None:
+            vc = getattr(visual, "vertex_colors", None)
+            if vc is not None and len(vc) == len(mesh.vertices):
+                return np.asarray(vc, dtype=np.uint8)[faces].mean(axis=1).astype(np.uint8)[:, :3]
+            return default
+
+        tex = np.asarray(texture.convert("RGB"), dtype=np.uint8)
+        tri_uv = np.asarray(uv, dtype=np.float32)[faces].mean(axis=1)
+        px = np.clip(tri_uv[:, 0] * (tex.shape[1] - 1), 0, tex.shape[1] - 1).astype(np.int32)
+        py = np.clip((1.0 - tri_uv[:, 1]) * (tex.shape[0] - 1), 0, tex.shape[0] - 1).astype(np.int32)
+        return tex[py, px]
+
+    @staticmethod
+    def _box_proxy(vertices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        lo = vertices.min(axis=0)
+        hi = vertices.max(axis=0)
+        x0, y0, z0 = lo
+        x1, y1, z1 = hi
+        verts = np.array(
+            [
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x0, y1, z0],
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
+            ],
+            dtype=np.float32,
+        )
+        faces = np.array(
+            [
+                [0, 1, 2], [0, 2, 3],
+                [4, 6, 5], [4, 7, 6],
+                [0, 4, 5], [0, 5, 1],
+                [1, 5, 6], [1, 6, 2],
+                [2, 6, 7], [2, 7, 3],
+                [3, 7, 4], [3, 4, 0],
+            ],
+            dtype=np.int32,
+        )
+        return verts, faces
+
+    def render(self, model, data, cam_id: int, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+        rgb = np.zeros((height, width, 3), dtype=np.uint8)
+        depth = np.full((height, width), np.inf, dtype=np.float32)
+
+        cam = model.cameras[int(cam_id)]
+        cam_pose = np.asarray(cam.get_pose(data), dtype=np.float32)
+        cam_pos = cam_pose[:3]
+        cam_rot = Rotation.from_quat(cam_pose[3:7]).as_matrix().astype(np.float32)
+        fovy = np.deg2rad(float(getattr(cam, "fovy", 45.0)))
+        fy = 0.5 * float(height) / max(np.tan(0.5 * fovy), 1e-6)
+        fx = fy
+        cx = 0.5 * (float(width) - 1.0)
+        cy = 0.5 * (float(height) - 1.0)
+
+        for obj in self.objects:
+            try:
+                pose = np.asarray(model.get_link(obj["link"]).get_pose(data), dtype=np.float32)
+            except Exception:
+                continue
+            obj_pos = pose[:3]
+            obj_rot = Rotation.from_quat(pose[3:7]).as_matrix().astype(np.float32)
+            verts_world = obj["vertices"] @ obj_rot.T + obj_pos
+            verts_cam = (verts_world - cam_pos) @ cam_rot
+            z = -verts_cam[:, 2]
+            valid = z > 1e-4
+            u = fx * (verts_cam[:, 0] / np.maximum(z, 1e-6)) + cx
+            v = cy - fy * (verts_cam[:, 1] / np.maximum(z, 1e-6))
+            screen = np.stack([u, v, z], axis=1)
+
+            for face, color in zip(obj["faces"], obj["face_colors"]):
+                if not np.all(valid[face]):
+                    continue
+                pts = screen[face]
+                self._raster_triangle(rgb, depth, pts, color)
+
+        return rgb, depth
+
+    @staticmethod
+    def _raster_triangle(rgb: np.ndarray, depth: np.ndarray, pts: np.ndarray, color: np.ndarray) -> None:
+        h, w = depth.shape
+        min_x = max(int(np.floor(np.min(pts[:, 0]))), 0)
+        max_x = min(int(np.ceil(np.max(pts[:, 0]))), w - 1)
+        min_y = max(int(np.floor(np.min(pts[:, 1]))), 0)
+        max_y = min(int(np.ceil(np.max(pts[:, 1]))), h - 1)
+        if min_x > max_x or min_y > max_y:
+            return
+
+        x0, y0, z0 = pts[0]
+        x1, y1, z1 = pts[1]
+        x2, y2, z2 = pts[2]
+        denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(float(denom)) < 1e-6:
+            return
+
+        xs = np.arange(min_x, max_x + 1, dtype=np.float32)
+        ys = np.arange(min_y, max_y + 1, dtype=np.float32)
+        xx, yy = np.meshgrid(xs + 0.5, ys + 0.5)
+        w0 = ((y1 - y2) * (xx - x2) + (x2 - x1) * (yy - y2)) / denom
+        w1 = ((y2 - y0) * (xx - x2) + (x0 - x2) * (yy - y2)) / denom
+        w2 = 1.0 - w0 - w1
+        mask = (w0 >= 0.0) & (w1 >= 0.0) & (w2 >= 0.0)
+        if not np.any(mask):
+            return
+        tri_depth = w0 * z0 + w1 * z1 + w2 * z2
+        patch_depth = depth[min_y : max_y + 1, min_x : max_x + 1]
+        update = mask & (tri_depth < patch_depth)
+        if not np.any(update):
+            return
+        patch_rgb = rgb[min_y : max_y + 1, min_x : max_x + 1]
+        patch_depth[update] = tri_depth[update]
+        patch_rgb[update] = color
+
+
+def composite_rgb_depth(gs_rgb: np.ndarray, gs_depth: np.ndarray, mesh_rgb: np.ndarray, mesh_depth: np.ndarray) -> np.ndarray:
+    gs_d = np.asarray(gs_depth, dtype=np.float32)
+    mesh_d = np.asarray(mesh_depth, dtype=np.float32)
+    valid_mesh = np.isfinite(mesh_d)
+    valid_gs = np.isfinite(gs_d) & (gs_d > 1e-6)
+    use_mesh = valid_mesh & ((~valid_gs) | (mesh_d < gs_d))
+    out = gs_rgb.copy()
+    out[use_mesh] = mesh_rgb[use_mesh]
+    return out
+
+
+class PyrenderMeshCompositor:
+    def __init__(self, object_cfgs: list[dict], width: int, height: int, scene_xml: Path | None = None):
+        import pyrender
+        import trimesh
+
+        self.pyrender = pyrender
+        self.width = int(width)
+        self.height = int(height)
+        self.scene = pyrender.Scene(bg_color=[0, 0, 0, 0], ambient_light=[0.55, 0.55, 0.55])
+        self.renderer = pyrender.OffscreenRenderer(viewport_width=self.width, viewport_height=self.height)
+        self.camera = pyrender.PerspectiveCamera(yfov=np.deg2rad(45.0), aspectRatio=float(width) / float(height))
+        self.camera_node = self.scene.add(self.camera, pose=np.eye(4, dtype=np.float32))
+        light = pyrender.DirectionalLight(color=np.ones(3), intensity=2.0)
+        self.light_node = self.scene.add(light, pose=np.eye(4, dtype=np.float32))
+        self.objects = []
+        mjcf_assets = self._parse_mjcf_assets(scene_xml) if scene_xml is not None else {}
+
+        for cfg in object_cfgs:
+            cfg = dict(cfg)
+            if "mesh" not in cfg:
+                cfg.update(self._object_cfg_from_mjcf(cfg["link"], mjcf_assets))
+            mesh_path = Path(cfg["mesh"])
+            if not mesh_path.is_absolute():
+                mesh_path = resolve_demo_path(mesh_path)
+            tri_scene = trimesh.load(mesh_path, force="scene")
+            scale = np.asarray(cfg.get("scale", [1.0, 1.0, 1.0]), dtype=np.float32)
+            if scale.shape == ():
+                scale = np.repeat(float(scale), 3).astype(np.float32)
+            tri_mesh = self._mjcf_mesh_from_trimesh_scene(tri_scene, trimesh)
+            if not np.allclose(scale, 1.0):
+                tri_mesh.apply_scale(scale)
+            mesh = pyrender.Mesh.from_trimesh(tri_mesh, smooth=True)
+            node = self.scene.add(mesh, pose=np.eye(4, dtype=np.float32))
+            local_pose = np.asarray(cfg.get("local_pose", np.eye(4, dtype=np.float32)), dtype=np.float32)
+            self.objects.append({"link": str(cfg["link"]), "node": node, "local_pose": local_pose})
+
+    def close(self) -> None:
+        self.renderer.delete()
+
+    def render(self, model, data, cam_id: int, width: int, height: int, system_camera=None) -> tuple[np.ndarray, np.ndarray]:
+        if int(width) != self.width or int(height) != self.height:
+            raise ValueError("PyrenderMeshCompositor resolution is fixed after construction")
+
+        if int(cam_id) == -1:
+            if system_camera is None:
+                raise ValueError("system_camera must be provided when rendering composite camera id -1")
+            cam_pose = np.asarray(system_camera.pose, dtype=np.float32)
+            fovy = 45.0
+        else:
+            cam = model.cameras[int(cam_id)]
+            cam_pose = np.asarray(cam.get_pose(data), dtype=np.float32)
+            fovy = float(getattr(cam, "fovy", 45.0))
+        cam_mat = self._pose_to_matrix(cam_pose)
+        self.camera.yfov = np.deg2rad(fovy)
+        self.scene.set_pose(self.camera_node, pose=cam_mat)
+        self.scene.set_pose(self.light_node, pose=cam_mat)
+
+        for obj in self.objects:
+            try:
+                pose = np.asarray(model.get_link(obj["link"]).get_pose(data), dtype=np.float32)
+            except Exception:
+                continue
+            self.scene.set_pose(obj["node"], pose=self._pose_to_matrix(pose) @ obj["local_pose"])
+
+        rgb, depth = self.renderer.render(self.scene, flags=self.pyrender.RenderFlags.RGBA)
+        rgb = np.asarray(rgb[..., :3], dtype=np.uint8)
+        depth = np.asarray(depth, dtype=np.float32)
+        depth[depth <= 0.0] = np.inf
+        return rgb, depth
+
+    @staticmethod
+    def _pose_to_matrix(pose: np.ndarray) -> np.ndarray:
+        mat = np.eye(4, dtype=np.float32)
+        mat[:3, :3] = Rotation.from_quat(pose[3:7]).as_matrix().astype(np.float32)
+        mat[:3, 3] = pose[:3]
+        return mat
+
+    @staticmethod
+    def _mjcf_mesh_from_trimesh_scene(tri_scene, trimesh):
+        geometries = list(tri_scene.geometry.values())
+        if not geometries:
+            raise ValueError("Composite mesh file does not contain any geometry")
+        if len(geometries) == 1:
+            return geometries[0].copy()
+        return trimesh.util.concatenate([geom.copy() for geom in geometries])
+
+    @staticmethod
+    def _parse_mjcf_assets(scene_xml: Path) -> dict:
+        root = ET.parse(scene_xml).getroot()
+        assets = {}
+        materials = {}
+        for material in root.findall("./asset/material"):
+            name = material.get("name")
+            rgba = material.get("rgba")
+            if name and rgba:
+                values = [float(x) for x in rgba.split()]
+                if len(values) == 3:
+                    values.append(1.0)
+                materials[name] = values[:4]
+        for mesh in root.findall("./asset/mesh"):
+            name = mesh.get("name")
+            if not name:
+                continue
+            scale_text = mesh.get("scale", "1 1 1")
+            scale = [float(x) for x in scale_text.split()]
+            if len(scale) == 1:
+                scale = scale * 3
+            assets[name] = {"file": mesh.get("file", ""), "scale": scale[:3]}
+        bodies = {body.get("name"): body for body in root.findall(".//body") if body.get("name")}
+        compiler = root.find("./compiler")
+        meshdir = compiler.get("meshdir", "") if compiler is not None else ""
+        return {"assets": assets, "materials": materials, "bodies": bodies, "meshdir": meshdir, "base_dir": scene_xml.parent}
+
+    @staticmethod
+    def _object_cfg_from_mjcf(link_name: str, parsed: dict) -> dict:
+        body = parsed["bodies"].get(link_name)
+        if body is None:
+            raise ValueError(f"Could not find MJCF body for composite object: {link_name}")
+        visual_geom = None
+        for geom in body.findall("./geom"):
+            if geom.get("type") == "mesh" and geom.get("contype", "1") == "0":
+                visual_geom = geom
+                break
+        if visual_geom is None:
+            for geom in body.findall("./geom"):
+                if geom.get("type") == "mesh":
+                    visual_geom = geom
+                    break
+        if visual_geom is None or not visual_geom.get("mesh"):
+            raise ValueError(f"Could not find mesh geom for composite object: {link_name}")
+
+        mesh_name = visual_geom.get("mesh")
+        asset = parsed["assets"].get(mesh_name)
+        if asset is None:
+            raise ValueError(f"Could not find mesh asset '{mesh_name}' for composite object: {link_name}")
+
+        local_pose = np.eye(4, dtype=np.float32)
+        if visual_geom.get("pos"):
+            local_pose[:3, 3] = np.asarray([float(x) for x in visual_geom.get("pos").split()], dtype=np.float32)
+        if visual_geom.get("quat"):
+            q = np.asarray([float(x) for x in visual_geom.get("quat").split()], dtype=np.float32)
+            local_pose[:3, :3] = Rotation.from_quat(q, scalar_first=True).as_matrix().astype(np.float32)
+
+        color = None
+        if visual_geom.get("material"):
+            color = parsed["materials"].get(visual_geom.get("material"))
+        if color is None and visual_geom.get("rgba"):
+            color = [float(x) for x in visual_geom.get("rgba").split()]
+            if len(color) == 3:
+                color.append(1.0)
+
+        mesh_file = (Path(parsed["base_dir"]) / parsed["meshdir"] / asset["file"]).resolve()
+        return {"mesh": mesh_file.as_posix(), "scale": asset["scale"], "local_pose": local_pose, "color": color}
+
+
 def main():
     config_parser = argparse.ArgumentParser(add_help=False)
     config_parser.add_argument("--config", type=str, default=None, help="Path to navigation JSON config")
@@ -152,6 +495,7 @@ def main():
     parser.add_argument("--debug_input", action="store_true", help="Print keyboard command changes")
     parser.add_argument("--auto_reset", action=argparse.BooleanOptionalAction, default=True, help="Reset robot when the policy detects a fall")
     parser.add_argument("--initial_qpos", type=float, nargs="*", default=None, help="Initial full dof_pos values")
+    parser.add_argument("--disable_composite", action="store_true", help="Disable configured mesh + 3DGS depth composition")
     parser.set_defaults(
         robot=config.get("robot", "go2"),
         scene=config.get("scene", "plane"),
@@ -164,6 +508,7 @@ def main():
         initial_qpos=config.get("initial_qpos"),
     )
     args = parser.parse_args()
+    composite_mesh_cfg = config.get("composite_mesh_objects", [])
     scene_gaussian_cfg = {
         name: Path(path)
         for name, path in config.get("scene_gaussians", DEFAULT_SCENE_GAUSSIANS).items()
@@ -287,6 +632,24 @@ def main():
         bottom_img = render.create_image(bottom_cam_img)
         bottom_widget = render.widgets.create_image_widget(bottom_img, layout=Layout(left=10, top=370, width=480, height=360))
 
+        composite_renderer = None
+        composite_img = None
+        composite_widget = None
+        system_composite_img = None
+        system_composite_widget = None
+        if composite_mesh_cfg and not args.disable_composite:
+            composite_renderer = PyrenderMeshCompositor(composite_mesh_cfg, 480, 360, scene_file)
+            composite_cam_img = np.full((360, 480, 3), [0, 0, 0], dtype=np.uint8)
+            composite_img = render.create_image(composite_cam_img)
+            composite_widget = render.widgets.create_image_widget(composite_img, layout=Layout(left=500, top=10, width=480, height=360))
+            system_composite_cam_img = np.full((360, 480, 3), [0, 0, 0], dtype=np.uint8)
+            system_composite_img = render.create_image(system_composite_cam_img)
+            system_composite_widget = render.widgets.create_image_widget(
+                system_composite_img,
+                layout=Layout(left=500, top=370, width=480, height=360),
+            )
+            print(f"Textured mesh + 3DGS composite enabled for {len(composite_mesh_cfg)} mesh objects.", flush=True)
+
         system_camera = render.system_camera
 
         step = [0]
@@ -352,6 +715,8 @@ def main():
             if render.input.is_key_just_pressed("esc") or render.input.is_key_just_pressed("escape"):
                 if data_collector:
                     data_collector.cleanup()
+                if composite_renderer is not None and hasattr(composite_renderer, "close"):
+                    composite_renderer.close()
                 return False
 
             if data_collector and render.input.is_key_just_pressed("r"):
@@ -370,20 +735,32 @@ def main():
                     gs_debug_printed[0] = True
 
                 if head_camera_id in results:
-                    rgb_tensor, _ = results[head_camera_id]
-                    rgb_np = rgb_tensor.cpu().numpy()
-                    if rgb_np.dtype != np.uint8:
-                        rgb_np = np.clip(rgb_np * 255, 0, 255).astype(np.uint8)
+                    rgb_tensor, depth_tensor = results[head_camera_id]
+                    rgb_np = tensor_rgb_to_u8(rgb_tensor)
                     head_img.pixels = rgb_np
                     head_rgb = rgb_np
+                    if composite_renderer is not None and composite_img is not None:
+                        mesh_rgb, mesh_depth = composite_renderer.render(model, data, head_camera_id, 480, 360)
+                        composite_img.pixels = composite_rgb_depth(
+                            rgb_np,
+                            tensor_depth_to_np(depth_tensor),
+                            mesh_rgb,
+                            mesh_depth,
+                        )
 
                 if -1 in results:
-                    rgb_tensor, _ = results[-1]
-                    rgb_np = rgb_tensor.cpu().numpy()
-                    if rgb_np.dtype != np.uint8:
-                        rgb_np = np.clip(rgb_np * 255, 0, 255).astype(np.uint8)
+                    rgb_tensor, depth_tensor = results[-1]
+                    rgb_np = tensor_rgb_to_u8(rgb_tensor)
                     bottom_img.pixels = rgb_np
                     system_rgb = rgb_np
+                    if composite_renderer is not None and system_composite_img is not None:
+                        mesh_rgb, mesh_depth = composite_renderer.render(model, data, -1, 480, 360, system_camera=system_camera)
+                        system_composite_img.pixels = composite_rgb_depth(
+                            rgb_np,
+                            tensor_depth_to_np(depth_tensor),
+                            mesh_rgb,
+                            mesh_depth,
+                        )
 
             if data_collector and head_rgb is not None and system_rgb is not None:
                 data_collector.add_frame({"head_camera": head_rgb, "system_camera": system_rgb})

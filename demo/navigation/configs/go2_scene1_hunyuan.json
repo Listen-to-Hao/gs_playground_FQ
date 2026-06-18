@@ -1,0 +1,26 @@
+{
+  "robot": "go2",
+  "scene": "nav_scene_1/mjcf/scene_hunyuan.xml",
+  "scene_gaussians": {
+    "scene": "nav_scene_1/3dgs/point_cloud.ply"
+  },
+  "assets_dir": "assets",
+  "robot_gs_dir": "assets/go2",
+  "composite_mesh_objects": [
+    {
+      "link": "hunyuan_bottle_body"
+    },
+    {
+      "link": "hunyuan_maojin_body"
+    },
+    {
+      "link": "hunyuan_lajitong_body"
+    },
+    {
+      "link": "hunyuan_bianzhidai_body"
+    }
+  ],
+  "save_dir": "data/navigation_go2_hunyuan",
+  "prompt": "Navigate in the scene with Hunyuan3D objects",
+  "auto_reset": true
+}
